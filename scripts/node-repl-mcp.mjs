@@ -21,85 +21,182 @@ import { Writable } from 'node:stream';
 import { createRequire } from 'node:module';
 
 const PROTOCOL_VERSION = '2024-11-05';
-const SERVER_INFO = { name: 'node-repl', version: '1.0.0' };
+const SERVER_INFO = { name: 'node-repl', version: '1.1.0' };
+const DEFAULT_TIMEOUT_MS = 30_000;
 
 // --- stdout is the JSON-RPC channel; never write anything else to it. ---
+// Keep a private handle to the real stdout writer for protocol messages, then
+// redirect process.stdout/stderr so that *anything* evaluated code prints —
+// including via host-side consoles such as require('node:console') or a
+// required module's own logging — lands in the capture buffer instead of
+// corrupting the JSON-RPC stream.
+const writeProtocol = process.stdout.write.bind(process.stdout);
 function send(message) {
-  process.stdout.write(JSON.stringify(message) + '\n');
+  writeProtocol(JSON.stringify(message) + '\n');
 }
 
-// Captures everything evaluated code prints via console.* into a buffer so it
-// can be returned in the tool result rather than corrupting the stdio channel.
 let captureBuffer = '';
-const captureConsole = new console.Console({
-  stdout: new Writable({ write(chunk, _enc, cb) { captureBuffer += chunk.toString(); cb(); } }),
-  stderr: new Writable({ write(chunk, _enc, cb) { captureBuffer += chunk.toString(); cb(); } }),
+function capture(chunk, encoding, cb) {
+  captureBuffer += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString();
+  const done = typeof encoding === 'function' ? encoding : cb;
+  if (typeof done === 'function') done();
+  return true;
+}
+process.stdout.write = capture;
+process.stderr.write = capture;
+
+// A stray rejection or exception from user code (e.g. a timer callback) must
+// never take the server down. Report it in the next result instead.
+process.on('unhandledRejection', (reason) => {
+  captureBuffer += `Unhandled rejection: ${cleanStack(reason)}\n`;
+});
+process.on('uncaughtException', (err) => {
+  captureBuffer += `Uncaught exception: ${cleanStack(err)}\n`;
 });
 
 // `require` resolved relative to the project root, so evaluated code can pull
 // in both Node built-ins and the project's own modules / dependencies.
 const projectRequire = createRequire(path.join(process.cwd(), 'index.js'));
 
-// Build (or rebuild) the persistent evaluation context.
+// Build (or rebuild) the persistent evaluation context. Each context gets its
+// own console and tracked timer functions, so a reset can cancel every timer
+// the old context scheduled and silence anything it still tries to print.
 let context;
+let disposeContext = () => {};
 function createContext() {
+  disposeContext();
+  let alive = true;
+  const timeouts = new Set();
+  const intervals = new Set();
+  const immediates = new Set();
+  const sink = new Writable({
+    write(chunk, _enc, cb) { if (alive) captureBuffer += chunk.toString(); cb(); },
+  });
   const sandbox = {
-    console: captureConsole,
+    console: new console.Console({ stdout: sink, stderr: sink }),
     require: projectRequire,
     process,
     Buffer,
-    setTimeout, clearTimeout, setInterval, clearInterval,
-    setImmediate, clearImmediate, queueMicrotask,
+    setTimeout: (fn, ms, ...a) => {
+      const t = setTimeout((...x) => { timeouts.delete(t); fn(...x); }, ms, ...a);
+      timeouts.add(t);
+      return t;
+    },
+    clearTimeout: (t) => { timeouts.delete(t); clearTimeout(t); },
+    setInterval: (fn, ms, ...a) => { const t = setInterval(fn, ms, ...a); intervals.add(t); return t; },
+    clearInterval: (t) => { intervals.delete(t); clearInterval(t); },
+    setImmediate: (fn, ...a) => {
+      const t = setImmediate((...x) => { immediates.delete(t); fn(...x); }, ...a);
+      immediates.add(t);
+      return t;
+    },
+    clearImmediate: (t) => { immediates.delete(t); clearImmediate(t); },
+    queueMicrotask,
     URL, URLSearchParams, TextEncoder, TextDecoder,
     structuredClone, fetch, AbortController,
     __filename: 'node_eval',
     __dirname: process.cwd(),
   };
   context = vm.createContext(sandbox);
+  disposeContext = () => {
+    alive = false;
+    timeouts.forEach(clearTimeout);
+    intervals.forEach(clearInterval);
+    immediates.forEach(clearImmediate);
+  };
 }
 createContext();
+
+function compiles(src) {
+  try {
+    return new vm.Script(src, { filename: 'node_eval' });
+  } catch {
+    return null;
+  }
+}
+
+// For a statement block containing top-level `await`, find the longest
+// trailing piece that is a standalone expression so its value can be returned.
+// Every candidate is compile-checked, so a wrong split simply doesn't parse.
+function asyncStatementsWithValue(code) {
+  const body = code.replace(/[\s;]+$/, '');
+  for (let i = -1; i < body.length; i++) {
+    if (i >= 0 && body[i] !== ';' && body[i] !== '\n') continue;
+    const head = body.slice(0, i + 1);
+    const tail = body.slice(i + 1);
+    if (!tail.trim()) continue;
+    const src = `(async () => { ${head}\n; return (${tail}\n); })()`;
+    if (compiles(src)) return src;
+  }
+  return null;
+}
 
 // Evaluate code in the persistent context. A staged cascade of wrappings is
 // tried in order; each candidate is *compiled* first, and only run if it
 // compiles, so a candidate that fails to parse never executes (no risk of
 // double-running side effects). The forms, in order:
-//   1. expression            -> captures the value, lets `{a:1}` parse as object
-//   2. async expression      -> same, for a single top-level `await` expression
-//   3. statements            -> declarations persist (let/const/var/function)
-//   4. async statements      -> statement block containing top-level `await`
-async function runEval(code) {
+//   1. object literal        -> only for input that looks like `{ ... }`
+//   2. statements            -> the script's completion value is returned, and
+//                               function/class/let/const/var declarations
+//                               persist in the context
+//   3. async expression      -> a single top-level `await` expression
+//   4. async statements      -> statement block with top-level `await`,
+//                               returning the final expression's value
+//   5. async statements      -> same, when no final expression can be split off
+// A returned promise (thenable) is awaited, so rejections become tool errors.
+// Execution is bounded: synchronous code by the vm timeout, async by a race.
+async function runEval(code, timeoutMs) {
   captureBuffer = '';
-  const candidates = [
-    { src: `(${code}\n)`, isAsync: false },
-    { src: `(async () => (${code}\n))()`, isAsync: true },
-    { src: code, isAsync: false },
-    { src: `(async () => { ${code}\n })()`, isAsync: true },
-  ];
+  const candidates = [];
+  if (/^\s*\{/.test(code) && /\}\s*;?\s*$/.test(code)) candidates.push(`(${code}\n)`);
+  candidates.push(code);
+  candidates.push(`(async () => (${code}\n))()`);
+  const withValue = asyncStatementsWithValue(code);
+  if (withValue) candidates.push(withValue);
+  candidates.push(`(async () => { ${code}\n })()`);
 
-  let lastCompileError;
-  for (const candidate of candidates) {
+  // If nothing compiles, report the error from the plain-statements form: it
+  // points at the user's own code rather than at one of the wrappers.
+  let reportedCompileError;
+  for (const src of candidates) {
     let script;
     try {
-      script = new vm.Script(candidate.src, { filename: 'node_eval' });
+      script = new vm.Script(src, { filename: 'node_eval' });
     } catch (err) {
-      lastCompileError = err; // Doesn't parse in this form — try the next.
-      continue;
+      if (src === code) reportedCompileError = err;
+      continue; // Doesn't parse in this form — try the next.
     }
+    let timer;
     try {
-      let result = script.runInContext(context);
-      if (candidate.isAsync) result = await result;
-      return { result, output: captureBuffer };
+      let result = script.runInContext(context, { timeout: timeoutMs });
+      if (result && typeof result.then === 'function') {
+        const pending = Promise.resolve(result);
+        pending.catch(() => {}); // Never leave it unhandled, even after a timeout.
+        result = await Promise.race([
+          pending,
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Evaluation timed out after ${timeoutMs}ms (async work abandoned; state is kept — use node_reset to clear it).`)),
+              timeoutMs,
+            );
+          }),
+        ]);
+      }
+      return { failed: false, result, output: captureBuffer };
     } catch (err) {
-      // Compiled and ran, but threw — this is a genuine runtime error.
-      return { err, output: captureBuffer };
+      // Compiled and ran, but threw — a genuine runtime error, whatever the
+      // thrown value (including `throw null` / `throw 0`).
+      return { failed: true, err, output: captureBuffer };
+    } finally {
+      clearTimeout(timer);
     }
   }
-  return { err: lastCompileError, output: captureBuffer };
+  return { failed: true, err: reportedCompileError, output: captureBuffer };
 }
 
 // Strip the server's own frames from an error stack so it reads like a REPL.
 function cleanStack(err) {
-  const raw = err && err.stack ? err.stack : 'Error: ' + String(err);
+  const raw = err && err.stack ? err.stack : 'Uncaught ' + util.inspect(err);
   const drop = /node-repl-mcp\.mjs|node:vm|node:internal|Script\.runInContext/;
   return raw
     .split('\n')
@@ -108,10 +205,10 @@ function cleanStack(err) {
     .trimEnd();
 }
 
-function formatResult({ err, result, output }) {
+function formatResult({ failed, err, result, output }) {
   let text = output || '';
   const sep = () => (text && !text.endsWith('\n') ? '\n' : '');
-  if (err) {
+  if (failed) {
     text += sep() + cleanStack(err);
   } else if (result !== undefined) {
     text += sep() + util.inspect(result, { depth: 4, colors: false });
@@ -127,14 +224,20 @@ const TOOLS = [
       'Evaluate JavaScript / Node.js code in a persistent REPL session. ' +
       'Variables and declarations (const/let/var/function/class) and require()d ' +
       'modules persist across calls, exactly like an interactive Node REPL. ' +
-      'Top-level await is supported. Returns captured console output plus the ' +
-      'value of the final expression. Note: to keep the result of a top-level ' +
-      "await across calls, assign without a declaration keyword (e.g. " +
-      '`data = await fetch(url)`) so it lands on the persistent global scope.',
+      'Top-level await is supported, and a returned promise is awaited. Returns ' +
+      'captured console output plus the value of the final expression. Each call ' +
+      `is bounded by timeout_ms (default ${DEFAULT_TIMEOUT_MS}). Note: in code that ` +
+      'uses top-level await, declarations do not persist — assign without a ' +
+      'declaration keyword (e.g. `data = await fetch(url)`) so the value lands ' +
+      'on the persistent global scope.',
     inputSchema: {
       type: 'object',
       properties: {
         code: { type: 'string', description: 'JavaScript source to evaluate.' },
+        timeout_ms: {
+          type: 'number',
+          description: `Maximum run time in milliseconds (default ${DEFAULT_TIMEOUT_MS}).`,
+        },
       },
       required: ['code'],
     },
@@ -150,8 +253,10 @@ async function handleToolCall(params) {
   const name = params && params.name;
   const args = (params && params.arguments) || {};
   if (name === 'node_eval') {
-    const outcome = await runEval(String(args.code ?? ''));
-    return { content: [{ type: 'text', text: formatResult(outcome) }], isError: !!outcome.err };
+    const requested = Number(args.timeout_ms);
+    const timeoutMs = Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : DEFAULT_TIMEOUT_MS;
+    const outcome = await runEval(String(args.code ?? ''), timeoutMs);
+    return { content: [{ type: 'text', text: formatResult(outcome) }], isError: outcome.failed };
   }
   if (name === 'node_reset') {
     createContext();

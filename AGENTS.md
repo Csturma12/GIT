@@ -79,6 +79,8 @@ matcher that skips static assets.
   tool. It exposes two tools:
   - `node_eval` — run JavaScript/Node code; variables, declarations, and
     `require`d modules persist across calls, and top-level `await` works.
+    Each call is bounded by `timeout_ms` (default 30s). In code that uses
+    top-level `await`, assign without `let`/`const` to keep a value.
   - `node_reset` — wipe the REPL state and start a fresh context.
 
   It has zero runtime dependencies (Node built-ins only). Approve the server
