@@ -3,6 +3,10 @@
     "node-repl": {
       "command": "node",
       "args": ["scripts/node-repl-mcp.mjs"]
+    },
+    "terminal49": {
+      "type": "http",
+      "url": "https://mcp.terminal49.com"
     }
   }
 }
